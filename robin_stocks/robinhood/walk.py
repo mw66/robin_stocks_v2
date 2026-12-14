@@ -1,11 +1,13 @@
-"""Pick an option contract to buy, and sell long option positions with a limit
-order that walks down from the ask."""
+"""Pick an option contract to buy, buy it (or shares) with a limit order that
+walks up from the bid, and sell long option positions with a limit order that
+walks down from the ask."""
 
 import datetime as dt
 import time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
+from robin_stocks.robinhood.account import get_open_stock_positions
 from robin_stocks.robinhood.helper import *
 from robin_stocks.robinhood.options import (
     find_tradable_options,
@@ -13,15 +15,26 @@ from robin_stocks.robinhood.options import (
     get_open_option_positions,
     get_option_instrument_data_by_id,
 )
-from robin_stocks.robinhood.orders import cancel_option_order, get_option_order_info, order_sell_option_limit_by_id
-from robin_stocks.robinhood.profiles import load_account_profile
-from robin_stocks.robinhood.stocks import get_latest_price
+from robin_stocks.robinhood.orders import (
+    cancel_option_order,
+    cancel_stock_order,
+    get_all_open_option_orders,
+    get_all_open_stock_orders,
+    get_option_order_info,
+    get_stock_order_info,
+    order_buy_limit,
+    order_buy_option_limit_by_id,
+    order_sell_option_limit_by_id,
+)
+from robin_stocks.robinhood.profiles import load_account_profile, load_portfolio_profile
+from robin_stocks.robinhood.stocks import get_latest_price, get_quotes, get_symbol_by_url
 from robin_stocks.robinhood.urls import *
 
 _ET = ZoneInfo("America/New_York")
 _ENDED = ("filled", "cancelled", "rejected", "failed")
 _CANCEL_WAIT_S = 10.0
 _QUOTE_BATCH = 20  # option instruments per market data request
+_STOCK_TICKS = (Decimal("0.0001"), Decimal("0.01"), Decimal("1.00"))  # sub-penny below $1
 
 BUY_MIN_DAYS, BUY_MAX_DAYS = 63, 126  # the expirations a hand buy searches
 BUY_MAX_RATIO = 1.25  # a wider ask / bid is not bought at all
@@ -117,9 +130,13 @@ def _place(row, price):
 
 def _sync(row, ctx):
     """Refresh the row's fill count from the working order; returns the order state."""
-    info = get_option_order_info(row["order_id"]) or {}
+    if ctx.get("stock"):
+        info = get_stock_order_info(row["order_id"]) or {}
+        processed = _dec(info.get("cumulative_quantity"))
+    else:
+        info = get_option_order_info(row["order_id"]) or {}
+        processed = _dec(info.get("processed_quantity"))
     state = info.get("state")
-    processed = _dec(info.get("processed_quantity"))
     row["filled"] = int(ctx["done"] + processed)
     if state in _ENDED:
         ctx["done"] += processed
@@ -130,7 +147,7 @@ def _sync(row, ctx):
 
 def _cancel(row, ctx):
     """Cancel the working order and wait until Robinhood confirms it ended. False if not confirmed."""
-    cancel_option_order(row["order_id"])
+    (cancel_stock_order if ctx.get("stock") else cancel_option_order)(row["order_id"])
     deadline = time.monotonic() + _CANCEL_WAIT_S
     while time.monotonic() < deadline:
         if _sync(row, ctx) in _ENDED:
@@ -366,3 +383,229 @@ def choose_contract(symbol, kind):
             f"the tightest is {best['ratio']:.2f} ({best['strike']} {best['expiration']})"
         )
     return best, ""
+
+
+def _step_up(price, ticks):
+    """The next valid price one tick above `price`."""
+    return price + _tick_at(price, ticks)
+
+
+def _stock_quote(symbol):
+    quote = (get_quotes(symbol) or [None])[0] or {}
+    return _dec(quote.get("bid_price")), _dec(quote.get("ask_price"))
+
+
+def _option_id_of(url):
+    return str(url or "").rstrip("/").rsplit("/", 1)[-1]
+
+
+def _holds(symbol, kind, account_number):
+    """Why the account already has a `symbol` `kind` position or open buy, or "" when it has neither."""
+    if kind == "STOCK":
+        for pos in get_open_stock_positions(account_number=account_number) or []:
+            if pos and (pos.get("symbol") or get_symbol_by_url(pos.get("instrument"))) == symbol:
+                return f"already holds {_dec(pos.get('quantity')).normalize():f} {symbol} shares"
+        for order in get_all_open_stock_orders(account_number=account_number) or []:
+            if order and order.get("side") == "buy":
+                if (order.get("symbol") or get_symbol_by_url(order.get("instrument"))) == symbol:
+                    return f"already has an open buy order for {symbol} shares"
+        return ""
+
+    def is_kind(option_id):
+        instrument = get_option_instrument_data_by_id(option_id) or {}
+        return str(instrument.get("type", "")).upper() == kind
+
+    for pos in get_open_option_positions(account_number=account_number) or []:
+        if pos and pos.get("chain_symbol") == symbol and pos.get("type") == "long" and is_kind(pos.get("option_id")):
+            return f"already holds a {symbol} {kind} position"
+    for order in get_all_open_option_orders(account_number=account_number) or []:
+        if not order or order.get("chain_symbol") != symbol:
+            continue
+        for leg in order.get("legs") or []:
+            if leg.get("side") == "buy" and leg.get("position_effect") == "open":
+                leg_kind = str(leg.get("option_type") or "").upper()
+                if leg_kind == kind or (not leg_kind and is_kind(_option_id_of(leg.get("option")))):
+                    return f"already has an open buy order for a {symbol} {kind}"
+    return ""
+
+
+def _place_buy(row, price, ctx):
+    remaining = row["quantity"] - row["filled"]
+    if ctx["stock"]:
+        order = order_buy_limit(
+            row["symbol"], remaining, float(price), account_number=row["account_number"], timeInForce="gfd"
+        )
+    else:
+        order = order_buy_option_limit_by_id(
+            "open", "debit", float(price), remaining, row["option_id"], account_number=row["account_number"], timeInForce="gfd"
+        )
+    if order is None:
+        # The request may still have reached Robinhood, so never re-send blindly.
+        row["status"] = "unknown: no reply to the order request; check open orders"
+        return
+    if "id" not in order:
+        row["status"] = f"rejected: {order.get('detail', order)}"
+        return
+    row.update(order_id=order["id"], price=price, status="working")
+    what = "shares" if ctx["stock"] else f"{row['strike']} {row['kind']} {row['expiration']}"
+    print(f"{row['account']} {row['symbol']} {what}: buy {remaining} @ {price}", file=get_output())
+
+
+@login_required
+def buy_walk(
+    symbol,
+    kind,
+    accounts=("ind", "ira"),
+    force=False,
+    step_s=5.0,
+    slot_pct=1.0,
+    sandbox=False,
+    preview=False,
+    end=dt.time(16, 0),
+) -> list[dict]:
+    """tradier_broker.buy_walk at Robinhood: open one `symbol` `kind` position with a
+    day limit that starts at the bid and rises one tick every `step_s` seconds,
+    never above the ask (read again at every step). The contract is chosen by
+    choose_contract; "stock" is the share itself. The account spends `slot_pct`
+    per cent of its equity; nothing when it already holds such a position, or the
+    slot does not reach one, unless `force`, which buys one.
+
+    Robinhood specifics:
+
+    * kind: 'CALL', 'PUT' or 'STOCK' (any case). accounts: 'ind' (individual),
+      'ira' (any IRA), or literal account numbers.
+    * One contract is chosen for all accounts, before anything is bought.
+    * Each account's slot is `slot_pct` per cent of its portfolio equity. The
+      quantity is the whole number of contracts (100 shares each) or shares that
+      the slot buys at the starting ask, rounded down.
+    * "Such a position" is a long position, or an open buy-to-open order, in the
+      same symbol and kind (any strike or expiration for options).
+    * force: buy exactly one contract or share in each account, whatever it holds
+      and whatever the slot.
+    * preview: return the plan without placing anything.
+    * end: Eastern time; nothing is placed after it, and unfilled orders are
+      cancelled then. Ctrl-C leaves orders working at the broker.
+    * sandbox: ignored; Robinhood has no paper account.
+    * Tick sizes: an option's min_ticks; for shares, a cent, or $0.0001 below $1.
+
+    :returns: One dict per account: account, account_number, symbol, kind, strike,
+        expiration, option_id, equity, slot, quantity, price, ceiling, filled,
+        order_id, status.
+    """
+    kind = kind.upper()
+    if kind not in ("CALL", "PUT", "STOCK"):
+        raise ValueError(f"kind must be 'CALL', 'PUT' or 'STOCK', got {kind!r}")
+    symbol = symbol.upper().strip()
+    stock = kind == "STOCK"
+    accounts = _account_numbers(accounts)
+
+    def blank(label, account_number):
+        return {
+            "account": label,
+            "account_number": account_number,
+            "symbol": symbol,
+            "kind": kind,
+            "strike": None,
+            "expiration": None,
+            "option_id": None,
+            "equity": None,
+            "slot": None,
+            "quantity": 0,
+            "price": None,
+            "ceiling": None,
+            "filled": 0,
+            "order_id": None,
+            "status": "",
+        }
+
+    if stock:
+        ticks, multiplier, contract = _STOCK_TICKS, Decimal(1), {}
+
+        def quote():
+            return _stock_quote(symbol)
+
+    else:
+        contract, why = choose_contract(symbol, kind)
+        if contract is None:
+            rows = [blank(label, number) for label, number in accounts]
+            for row in rows:
+                row["status"] = f"skipped: {why}"
+            return rows
+        instrument = get_option_instrument_data_by_id(contract["option_id"]) or {}
+        ticks = _ticks(instrument)
+        multiplier = _dec(instrument.get("trade_value_multiplier")) or Decimal(100)
+
+        def quote():
+            return _quote(contract["url"])
+
+    bid, ask = quote()
+    rows, ctxs = [], []
+    for label, account_number in accounts:
+        row = blank(label, account_number)
+        row.update(strike=contract.get("strike"), expiration=contract.get("expiration"), option_id=contract.get("option_id"))
+        rows.append(row)
+        ctxs.append({"stock": stock, "done": Decimal(0)})
+        equity = _dec((load_portfolio_profile(account_number=account_number) or {}).get("equity"))
+        slot = (equity * _dec(slot_pct) / 100).quantize(Decimal("0.01"))
+        row.update(equity=equity, slot=slot)
+        if bid <= 0 or ask <= 0 or ask < bid:
+            row["status"] = f"skipped: no usable quote (bid {bid}, ask {ask})"
+            continue
+        ceiling = _snap(ask, ticks, ROUND_FLOOR)
+        start = min(max(_snap(bid, ticks, ROUND_CEILING), ticks[0]), ceiling)
+        row.update(price=start, ceiling=ceiling)
+        if force:
+            row["quantity"] = 1
+        else:
+            held = _holds(symbol, kind, account_number)
+            if held:
+                row["status"] = f"skipped: {held}"
+                continue
+            count = int(slot // (ask * multiplier))
+            if count < 1:
+                row["status"] = f"skipped: slot {slot} does not reach one at the ask {ask}"
+                continue
+            row["quantity"] = count
+        row["status"] = "preview" if preview else "pending"
+
+    if preview:
+        return rows
+    if _now_et() >= end:
+        for row in rows:
+            if row["status"] == "pending":
+                row["status"] = f"not placed: past end time {end}"
+        return rows
+
+    def working():
+        return [(r, c) for r, c in zip(rows, ctxs, strict=True) if r["order_id"]]
+
+    try:
+        for row, ctx in zip(rows, ctxs, strict=True):
+            if row["status"] == "pending":
+                _place_buy(row, row["price"], ctx)
+
+        while working() and _now_et() < end:
+            time.sleep(step_s)
+            for row, ctx in working():
+                if _sync(row, ctx) in _ENDED:
+                    continue
+                _bid, ask = quote()
+                if ask > 0:
+                    row["ceiling"] = _snap(ask, ticks, ROUND_FLOOR)
+                target = min(_step_up(row["price"], ticks), row["ceiling"])
+                if target == row["price"]:
+                    continue
+                if not _cancel(row, ctx):
+                    continue  # still working; never stack a second order on top of it
+                if row["status"] == "cancelled" and row["filled"] < row["quantity"]:
+                    _place_buy(row, target, ctx)
+
+        for row, ctx in working():
+            if _cancel(row, ctx) and row["status"] == "cancelled":
+                row["status"] = f"cancelled at end time {end}"
+    except KeyboardInterrupt:
+        for row, _ctx in working():
+            row["status"] = "left working (interrupted)"
+        print("Interrupted; open orders are left working at Robinhood.", file=get_output())
+
+    return rows

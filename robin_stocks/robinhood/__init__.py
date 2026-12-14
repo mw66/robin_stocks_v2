@@ -140,6 +140,7 @@ from .orders import (
     order_buy_limit,
     order_buy_market,
     order_buy_option_limit,
+    order_buy_option_limit_by_id,
     order_buy_option_stop_limit,
     order_buy_stop_limit,
     order_buy_stop_loss,
@@ -201,4 +202,4 @@ from .stocks import (
     get_stock_quote_by_symbol,
     get_symbol_by_url,
 )
-from .walk import choose_contract, sell_walk
+from .walk import buy_walk, choose_contract, sell_walk
