@@ -151,3 +151,23 @@ def test_quotes_are_batched():
 def test_bad_kind():
     with pytest.raises(ValueError):
         sw.choose_contract("IBM", "STRADDLE")
+
+
+def test_tightest_spread_wins_across_strikes_and_expirations():
+    options = {
+        (EDGE_LOW, "call"): [("near100", "100"), ("near105", "105")],
+        (IN_WINDOW, "call"): [("mid100", "100"), ("mid105", "105")],
+        (EDGE_HIGH, "call"): [("far100", "100"), ("far105", "105")],
+    }
+    quotes = {
+        "near100": ("2.00", "2.30", 500),
+        "near105": ("1.00", "1.20", 500),
+        "mid100": ("3.00", "3.30", 500),
+        "mid105": ("2.00", "2.10", 1),  # 1.05: the tightest of all six
+        "far100": ("4.00", "4.40", 500),
+        "far105": ("3.00", "3.20", 500),
+    }
+    market = Market(dates=[EDGE_LOW, IN_WINDOW, EDGE_HIGH], options=options, quotes=quotes)
+    contract, why = run(market)
+    assert why == ""
+    assert (contract["option_id"], contract["strike"], contract["expiration"]) == ("mid105", "105", IN_WINDOW)
