@@ -201,4 +201,4 @@ from .stocks import (
     get_stock_quote_by_symbol,
     get_symbol_by_url,
 )
-from .walk import sell_walk
+from .walk import choose_contract, sell_walk
