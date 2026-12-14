@@ -1434,6 +1434,61 @@ def order_sell_option_stop_limit(
 
 
 @login_required
+def order_buy_option_limit_by_id(
+    positionEffect, creditOrDebit, price, quantity, optionID, account_number=None, timeInForce="gtc", jsonify=True
+):
+    """Submits a limit order to buy an option by its instrument ID. i.e. place a long call or a long put.
+
+    :param positionEffect: Either 'open' for a buy to open effect or 'close' for a buy to close effect.
+    :type positionEffect: str
+    :param creditOrDebit: Either 'debit' or 'credit'.
+    :type creditOrDebit: str
+    :param price: The limit price to trigger a buy of the option.
+    :type price: float
+    :param quantity: The number of options to buy.
+    :type quantity: int
+    :param optionID: The Robinhood option instrument id (resolve via id_for_option).
+    :type optionID: str
+    :param account_number: the robinhood account number.
+    :type account_number: Optional[str]
+    :param timeInForce: Changes how long the order will be in effect for. 'gtc' = good until cancelled. \
+    'gfd' = good for the day. 'ioc' = immediate or cancel. 'opg' execute at opening.
+    :type timeInForce: Optional[str]
+    :param jsonify: If set to False, function will return the request object which contains status code and headers.
+    :type jsonify: Optional[bool]
+    :returns: Dictionary that contains information regarding the buying of options, \
+    such as the order id, the state of order (queued, confired, filled, failed, canceled, etc.), \
+    the price, and the quantity.
+
+    """
+    payload = {
+        "account": load_account_profile(account_number=account_number, info="url"),
+        "direction": creditOrDebit,
+        "time_in_force": timeInForce,
+        "legs": [
+            {
+                "position_effect": positionEffect,
+                "side": "buy",
+                "ratio_quantity": 1,
+                "option": option_instruments_url(optionID),
+            },
+        ],
+        "type": "limit",
+        "trigger": "immediate",
+        "price": price,
+        "quantity": quantity,
+        "override_day_trade_checks": False,
+        "override_dtbp_checks": False,
+        "ref_id": str(uuid4()),
+    }
+
+    url = option_orders_url(account_number=account_number)
+    data = request_post(url, payload, json=True, jsonify_data=jsonify)
+
+    return data
+
+
+@login_required
 def order_sell_option_limit_by_id(
     positionEffect, creditOrDebit, price, quantity, optionID, account_number=None, timeInForce="gtc", jsonify=True
 ):
