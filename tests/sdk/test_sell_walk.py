@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
+import logging
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -221,3 +223,48 @@ def test_nothing_is_placed_after_end_time(run):
     rows = run(broker, now=dt.time(16, 5))
     assert broker.placed == []
     assert all(r["status"].startswith("not placed") for r in rows)
+
+
+# --------------------------------------------------------------------------- logging
+
+
+def test_every_limit_order_is_logged_at_info(run, caplog):
+    one = {"IND1": [_position()], "IRA1": []}
+    states = [("confirmed", "0"), ("cancelled", "0")] * 3 + [("filled", "2")]
+    broker = Broker(quotes=[("2.20", "2.40")], states=states, positions=one)
+    with caplog.at_level(logging.INFO, logger="robin_stocks.robinhood.walk"):
+        run(broker)
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert lines == [
+        f"ind ...IND1 IBM 150 CALL 2027-01-15: sell 2 @ {price} limit gfd: placed, order ord{n}"
+        for n, price in enumerate(["2.40", "2.35", "2.30", "2.25"], 1)
+    ]
+
+
+def test_an_order_with_no_reply_is_logged_as_a_warning(run, caplog):
+    one = {"IND1": [_position()], "IRA1": []}
+    broker = Broker(quotes=[("2.20", "2.40")], positions=one)
+    broker.place = lambda *a, **k: None
+    with caplog.at_level(logging.INFO, logger="robin_stocks.robinhood.walk"):
+        run(broker)
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (
+            logging.WARNING,
+            "ind ...IND1 IBM 150 CALL 2027-01-15: sell 2 @ 2.40 limit gfd: no reply; the order may still have reached Robinhood",
+        )
+    ]
+
+
+def test_log_lines_are_printed_when_logging_is_not_set_up():
+    row = {
+        "account": "ira",
+        "account_number": "5PY12345678",
+        "symbol": "IBM",
+        "kind": "CALL",
+        "strike": "150.0000",
+        "expiration": "2027-01-15",
+    }
+    out = io.StringIO()
+    with patch.object(sw._LOG, "hasHandlers", return_value=False), patch.object(sw, "get_output", return_value=out):
+        sw._log_order(row, "sell", 1, Decimal("2.40"), {"id": "ord9"})
+    assert out.getvalue() == "ira ...5678 IBM 150 CALL 2027-01-15: sell 1 @ 2.40 limit gfd: placed, order ord9\n"

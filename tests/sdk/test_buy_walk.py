@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -308,3 +309,38 @@ def test_stock_walk_steps_a_cent(run):
     )
     run(broker, kind="STOCK", accounts=("ind",))
     assert [p[1] for p in broker.placed] == [150.00, 150.01, 150.02]
+
+
+# --------------------------------------------------------------------------- logging
+
+
+def test_every_buy_order_is_logged_at_info(run, caplog):
+    broker = Broker(
+        quotes=[("2.20", "2.40")],
+        equity={"IND1": "30000", "IRA1": "0"},
+        states=[("confirmed", "0"), ("cancelled", "0"), ("filled", "1")],
+    )
+    with caplog.at_level(logging.INFO, logger="robin_stocks.robinhood.walk"):
+        run(broker, accounts=("ind",))
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.INFO] == [
+        "ind ...IND1 IBM 150 CALL 2027-03-19: buy 1 @ 2.20 limit gfd: placed, order ord1",
+        "ind ...IND1 IBM 150 CALL 2027-03-19: buy 1 @ 2.25 limit gfd: placed, order ord2",
+    ]
+
+
+def test_share_orders_are_logged(run, caplog):
+    broker = Broker(quotes=[("150.00", "150.10")], equity={"IND1": "30000", "IRA1": "0"}, states=[("filled", "2")])
+    with caplog.at_level(logging.INFO, logger="robin_stocks.robinhood.walk"):
+        run(broker, kind="STOCK", accounts=("ind",))
+    assert [r.getMessage() for r in caplog.records] == ["ind ...IND1 IBM shares: buy 1 @ 150.00 limit gfd: placed, order ord1"]
+
+
+def test_a_rejected_buy_is_logged_as_a_warning(run, caplog):
+    broker = Broker(quotes=[("2.20", "2.40")], equity={"IND1": "30000", "IRA1": "0"})
+    broker.place_option = lambda *a, **k: {"detail": "Not enough buying power."}
+    with caplog.at_level(logging.INFO, logger="robin_stocks.robinhood.walk"):
+        rows = run(broker, accounts=("ind",))
+    assert rows[0]["status"] == "rejected: Not enough buying power."
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.WARNING, "ind ...IND1 IBM 150 CALL 2027-03-19: buy 1 @ 2.20 limit gfd: rejected: Not enough buying power.")
+    ]
