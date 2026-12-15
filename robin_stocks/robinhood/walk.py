@@ -3,6 +3,7 @@ walks up from the bid, and sell long option positions with a limit order that
 walks down from the ask."""
 
 import datetime as dt
+import logging
 import time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
@@ -31,6 +32,7 @@ from robin_stocks.robinhood.stocks import get_latest_price, get_quotes, get_symb
 from robin_stocks.robinhood.urls import *
 
 _ET = ZoneInfo("America/New_York")
+_LOG = logging.getLogger(__name__)
 _ENDED = ("filled", "cancelled", "rejected", "failed")
 _CANCEL_WAIT_S = 10.0
 _QUOTE_BATCH = 20  # option instruments per market data request
@@ -112,11 +114,36 @@ def _account_numbers(accounts):
     return found
 
 
+def _log(level, message):
+    """Log through the robin_stocks.robinhood.walk logger, and print to get_output()
+    as well when the program has not set up logging, so the line is never lost."""
+    _LOG.log(level, message)
+    if not _LOG.hasHandlers():
+        print(message, file=get_output())
+
+
+def _log_order(row, side, quantity, price, order):
+    """One line per limit order request: what, where, at what price, and how it went."""
+    account = f"{row['account']} ...{str(row['account_number'])[-4:]}"
+    if row["kind"] == "STOCK":
+        what = f"{row['symbol']} shares"
+    else:
+        what = f"{row['symbol']} {_dec(row['strike']).normalize():f} {row['kind']} {row['expiration']}"
+    head = f"{account} {what}: {side} {quantity} @ {price} limit gfd"
+    if order is None:
+        _log(logging.WARNING, f"{head}: no reply; the order may still have reached Robinhood")
+    elif "id" not in order:
+        _log(logging.WARNING, f"{head}: rejected: {order.get('detail', order)}")
+    else:
+        _log(logging.INFO, f"{head}: placed, order {order['id']}")
+
+
 def _place(row, price):
     remaining = row["quantity"] - row["filled"]
     order = order_sell_option_limit_by_id(
         "close", "credit", float(price), remaining, row["option_id"], account_number=row["account_number"], timeInForce="gfd"
     )
+    _log_order(row, "sell", remaining, price, order)
     if order is None:
         # The request may still have reached Robinhood, so never re-send blindly.
         row["status"] = "unknown: no reply to the order request; check open orders"
@@ -125,7 +152,6 @@ def _place(row, price):
         row["status"] = f"rejected: {order.get('detail', order)}"
         return
     row.update(order_id=order["id"], price=price, status="working")
-    print(f"{row['account']} {row['symbol']} {row['strike']} {row['kind']}: sell {remaining} @ {price}", file=get_output())
 
 
 def _sync(row, ctx):
@@ -277,7 +303,7 @@ def sell_walk(
     except KeyboardInterrupt:
         for row, _ctx in working():
             row["status"] = "left working (interrupted)"
-        print("Interrupted; open orders are left working at Robinhood.", file=get_output())
+        _log(logging.WARNING, "Interrupted; open orders are left working at Robinhood.")
 
     return rows
 
@@ -439,6 +465,7 @@ def _place_buy(row, price, ctx):
         order = order_buy_option_limit_by_id(
             "open", "debit", float(price), remaining, row["option_id"], account_number=row["account_number"], timeInForce="gfd"
         )
+    _log_order(row, "buy", remaining, price, order)
     if order is None:
         # The request may still have reached Robinhood, so never re-send blindly.
         row["status"] = "unknown: no reply to the order request; check open orders"
@@ -447,8 +474,6 @@ def _place_buy(row, price, ctx):
         row["status"] = f"rejected: {order.get('detail', order)}"
         return
     row.update(order_id=order["id"], price=price, status="working")
-    what = "shares" if ctx["stock"] else f"{row['strike']} {row['kind']} {row['expiration']}"
-    print(f"{row['account']} {row['symbol']} {what}: buy {remaining} @ {price}", file=get_output())
 
 
 @login_required
@@ -606,6 +631,6 @@ def buy_walk(
     except KeyboardInterrupt:
         for row, _ctx in working():
             row["status"] = "left working (interrupted)"
-        print("Interrupted; open orders are left working at Robinhood.", file=get_output())
+        _log(logging.WARNING, "Interrupted; open orders are left working at Robinhood.")
 
     return rows
