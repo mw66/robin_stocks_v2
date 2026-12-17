@@ -109,11 +109,12 @@ def test_step_down_uses_the_tick_of_each_price_band():
     assert sw._step_down(Decimal("1.00"), TICKS) == Decimal("0.95")
 
 
-def test_cost_floor_is_the_smallest_valid_price_above_cost():
-    assert sw._above(Decimal("2.00"), TICKS) == Decimal("2.05")
-    assert sw._above(Decimal("2.01"), TICKS) == Decimal("2.05")
-    assert sw._above(Decimal("2.97"), TICKS) == Decimal("3.00")
-    assert sw._above(Decimal("3.00"), TICKS) == Decimal("3.10")
+def test_cost_floor_is_the_smallest_valid_price_at_or_above_cost():
+    assert sw._at_or_above(Decimal("2.00"), TICKS) == Decimal("2.00")
+    assert sw._at_or_above(Decimal("2.01"), TICKS) == Decimal("2.05")
+    assert sw._at_or_above(Decimal("2.97"), TICKS) == Decimal("3.00")
+    assert sw._at_or_above(Decimal("3.00"), TICKS) == Decimal("3.00")
+    assert sw._at_or_above(Decimal("3.01"), TICKS) == Decimal("3.10")
 
 
 # --------------------------------------------------------------------------- planning
@@ -137,11 +138,21 @@ def test_put_positions_are_ignored_for_a_call_walk(run):
     assert rows == []
 
 
-def test_skips_when_bid_is_not_above_cost(run):
-    broker = Broker(quotes=[("1.90", "2.40")])
+def test_bid_below_cost_still_sells_from_the_ask_down_to_the_cost(run):
+    # The TVTX case: bid under cost used to skip the position entirely.
+    one = {"IND1": [_position()], "IRA1": []}
+    states = [("confirmed", "0"), ("cancelled", "0")] * 8 + [("filled", "2")]
+    broker = Broker(quotes=[("1.90", "2.40")], states=states, positions=one)
     rows = run(broker)
-    assert all(r["status"].startswith("skipped") for r in rows)
-    assert broker.placed == []
+    assert rows[0]["floor"] == Decimal("2.00")
+    assert [p[1] for p in broker.placed] == [2.40, 2.35, 2.30, 2.25, 2.20, 2.15, 2.10, 2.05, 2.00]
+    assert rows[0]["status"] == "filled"
+
+
+def test_floor_is_the_bid_when_the_bid_is_above_cost(run):
+    broker = Broker(quotes=[("2.20", "2.40")])
+    rows = run(broker, preview=True)
+    assert rows[0]["floor"] == Decimal("2.20")
 
 
 def test_force_sells_down_to_the_bid(run):
@@ -150,11 +161,11 @@ def test_force_sells_down_to_the_bid(run):
     assert rows[0]["floor"] == Decimal("1.90")
 
 
-def test_anyway_places_but_keeps_the_cost_floor(run):
+def test_anyway_is_accepted_and_changes_nothing(run):
     broker = Broker(quotes=[("1.90", "2.40")])
     rows = run(broker, anyway=True, preview=True)
     assert rows[0]["status"] == "preview"
-    assert rows[0]["floor"] == Decimal("2.05")
+    assert rows[0]["floor"] == Decimal("2.00")
 
 
 def test_qty_caps_the_total_across_accounts(run):
