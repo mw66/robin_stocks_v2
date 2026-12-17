@@ -425,13 +425,21 @@ def _option_id_of(url):
     return str(url or "").rstrip("/").rsplit("/", 1)[-1]
 
 
+def _orders_since():
+    """The start_date for open-order lookups: yesterday in New York. Without one, Robinhood
+    pages through every order the account ever placed, which can take many minutes."""
+    return (_today_et() - dt.timedelta(days=1)).isoformat()
+
+
 def _holds(symbol, kind, account_number):
-    """Why the account already has a `symbol` `kind` position or open buy, or "" when it has neither."""
+    """Why the account already has a `symbol` `kind` position or open buy, or "" when it has neither.
+    Open orders are read from yesterday on (see _orders_since)."""
+    since = _orders_since()
     if kind == "STOCK":
         for pos in get_open_stock_positions(account_number=account_number) or []:
             if pos and (pos.get("symbol") or get_symbol_by_url(pos.get("instrument"))) == symbol:
                 return f"already holds {_dec(pos.get('quantity')).normalize():f} {symbol} shares"
-        for order in get_all_open_stock_orders(account_number=account_number) or []:
+        for order in get_all_open_stock_orders(account_number=account_number, start_date=since) or []:
             if order and order.get("side") == "buy":
                 if (order.get("symbol") or get_symbol_by_url(order.get("instrument"))) == symbol:
                     return f"already has an open buy order for {symbol} shares"
@@ -444,7 +452,7 @@ def _holds(symbol, kind, account_number):
     for pos in get_open_option_positions(account_number=account_number) or []:
         if pos and pos.get("chain_symbol") == symbol and pos.get("type") == "long" and is_kind(pos.get("option_id")):
             return f"already holds a {symbol} {kind} position"
-    for order in get_all_open_option_orders(account_number=account_number) or []:
+    for order in get_all_open_option_orders(account_number=account_number, start_date=since) or []:
         if not order or order.get("chain_symbol") != symbol:
             continue
         for leg in order.get("legs") or []:

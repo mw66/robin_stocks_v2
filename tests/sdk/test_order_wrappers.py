@@ -52,6 +52,12 @@ def test_get_all_open_stock_orders_filters_cancel_present() -> None:
     assert out[0]["id"] == "2"
 
 
+def test_get_all_open_stock_orders_passes_start_date() -> None:
+    with patch("robin_stocks.robinhood.orders.request_get", return_value=[]) as rg:
+        orders.get_all_open_stock_orders(start_date="2026-12-15")
+    assert "updated_at[gte]=2026-12-15" in rg.call_args[0][0]
+
+
 def test_get_all_open_option_orders_filters_cancel_url() -> None:
     raw = [{"id": "1", "cancel_url": None}, {"id": "2", "cancel_url": "url"}]
     with patch("robin_stocks.robinhood.orders.request_get", return_value=raw):
