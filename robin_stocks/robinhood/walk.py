@@ -80,10 +80,9 @@ def _step_down(price, ticks):
     return price - (above if cutoff is not None and price > cutoff else below)
 
 
-def _above(cost, ticks):
-    """The smallest valid price strictly above `cost`."""
-    price = _snap(cost, ticks, ROUND_CEILING)
-    return price if price > cost else price + _tick_at(price, ticks)
+def _at_or_above(cost, ticks):
+    """The smallest valid price at or above `cost`."""
+    return _snap(cost, ticks, ROUND_CEILING)
 
 
 def _quote(instrument_url):
@@ -197,8 +196,8 @@ def sell_walk(
 ) -> list[dict]:
     """tradier_broker.sell_walk at Robinhood: sell every long `symbol` `kind` position
     with a day limit that starts at the ask and falls one tick every `step_s`
-    seconds, never below the floor (the bid, or the smallest price above the cost
-    price when that is higher; `force` drops the cost floor). The floor is read
+    seconds, never below the floor: max(bid, cost price), each rounded up to a
+    valid price (`force` drops the cost, so the floor is the bid). The floor is read
     again at every step. Orders rest until they fill or `end`; Ctrl-C leaves them
     working at the broker.
 
@@ -206,8 +205,9 @@ def sell_walk(
 
     * kind: 'CALL' or 'PUT'. accounts: 'ind' (individual), 'ira' (any IRA), or literal
       account numbers.
-    * A position whose bid is not above its cost price is skipped unless `force`
-      (sell down to the bid) or `anyway` (place it, but keep the cost floor).
+    * A position is placed even when its bid is at or below its cost price: the
+      order then rests at the cost floor or above, in case the bid rises.
+    * anyway: ignored; kept so older calls still work.
     * qty: most contracts to sell in total, taken in account order; None sells all.
     * preview: return the plan (start price, floor, cost) without placing anything.
     * end: Eastern time; unfilled orders are cancelled then.
@@ -234,14 +234,13 @@ def sell_walk(
                 continue
             ticks = _ticks(instrument)
             cost = _dec(pos.get("average_price")) / (_dec(pos.get("trade_value_multiplier")) or Decimal(100))
-            cost_floor = None if force else _above(cost, ticks)
+            cost_floor = None if force else _at_or_above(cost, ticks)
             bid, ask = _quote(instrument["url"])
-            skip = not (force or anyway) and bid <= cost
             held = int(_dec(pos.get("quantity")) - _dec(pos.get("pending_sell_quantity")))
-            count = held if left is None or skip else min(held, left)
+            count = held if left is None else min(held, left)
             if count <= 0:
                 continue
-            if left is not None and not skip:
+            if left is not None:
                 left -= count
             floor = _floor(bid, cost_floor, ticks)
             start = max(_snap(ask, ticks, ROUND_FLOOR), floor) if ask else floor
@@ -261,8 +260,6 @@ def sell_walk(
                 "order_id": None,
                 "status": "preview" if preview else "pending",
             }
-            if skip:
-                row["status"] = f"skipped: bid {bid} is not above cost {cost}"
             rows.append(row)
             ctxs.append({"ticks": ticks, "url": instrument["url"], "cost_floor": cost_floor, "done": Decimal(0)})
 
