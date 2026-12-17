@@ -48,6 +48,15 @@ class Broker:
         self.instruments = {"opt-call": INSTRUMENT}
         self.placed = []
         self.cancelled = []
+        self.since = []  # start_date passed to each open-order lookup
+
+    def open_option_orders(self, account_number, start_date):
+        self.since.append(("option", account_number, start_date))
+        return self.option_orders[account_number]
+
+    def open_stock_orders(self, account_number, start_date):
+        self.since.append(("stock", account_number, start_date))
+        return self.stock_orders[account_number]
 
     def accounts(self, **_):
         return [
@@ -111,15 +120,11 @@ def run():
             patch.object(
                 sw, "get_open_option_positions", side_effect=lambda account_number: broker.option_positions[account_number]
             ),
-            patch.object(
-                sw, "get_all_open_option_orders", side_effect=lambda account_number: broker.option_orders[account_number]
-            ),
+            patch.object(sw, "get_all_open_option_orders", side_effect=broker.open_option_orders),
             patch.object(
                 sw, "get_open_stock_positions", side_effect=lambda account_number: broker.stock_positions[account_number]
             ),
-            patch.object(
-                sw, "get_all_open_stock_orders", side_effect=lambda account_number: broker.stock_orders[account_number]
-            ),
+            patch.object(sw, "get_all_open_stock_orders", side_effect=broker.open_stock_orders),
             patch.object(sw, "get_symbol_by_url", side_effect=lambda url: url.rsplit("/", 2)[-2]),
             patch.object(sw, "order_buy_option_limit_by_id", side_effect=broker.place_option),
             patch.object(sw, "order_buy_limit", side_effect=broker.place_stock),
@@ -206,6 +211,20 @@ def test_open_buy_order_counts_as_holding(run):
     ]
     rows = run(broker, preview=True)
     assert rows[1]["status"] == "skipped: already has an open buy order for a IBM CALL"
+
+
+def test_open_orders_are_read_from_yesterday_in_new_york(run):
+    broker = Broker(quotes=[("2.20", "2.40")])
+    with patch.object(sw, "_today_et", return_value=dt.date(2026, 12, 16)):
+        run(broker, preview=True)
+    assert broker.since == [("option", "IND1", "2026-12-15"), ("option", "IRA1", "2026-12-15")]
+
+
+def test_stock_open_orders_are_read_from_yesterday_too(run):
+    broker = Broker(quotes=[("150.00", "150.10")], contract=None)
+    with patch.object(sw, "_today_et", return_value=dt.date(2027, 1, 1)):
+        run(broker, kind="STOCK", preview=True)
+    assert broker.since == [("stock", "IND1", "2026-12-31"), ("stock", "IRA1", "2026-12-31")]
 
 
 def test_force_buys_one_even_when_held_and_slot_is_short(run):
